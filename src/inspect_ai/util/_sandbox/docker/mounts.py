@@ -57,7 +57,7 @@ def _unsafe_opt_in(config: dict[str, Any], name: str) -> bool:
 
 
 def _reject_docker_socket_mounts(config: dict[str, Any]) -> None:
-    """Reject host paths that hold the Docker or containerd socket, even read-only.
+    """Reject mounts of the Docker or containerd socket, even read-only.
 
     A container that can connect to either socket controls containers on the
     host, and a read-only mount still allows connecting. This catches mistakes
@@ -70,20 +70,19 @@ def _reject_docker_socket_mounts(config: dict[str, Any]) -> None:
     def check(subject: str, host_path: Any) -> None:
         if not isinstance(host_path, str):
             return
-        candidates = {_host_path(host_path), _host_path(os.path.realpath(host_path))}
-        for socket in sockets:
-            if any(socket.is_relative_to(candidate) for candidate in candidates):
-                engine = "containerd" if socket.name == "containerd.sock" else "Docker"
-                raise PrerequisiteError(
-                    f"{subject} is not permitted: it exposes the {engine} socket "
-                    f"({socket}), which gives the container control of {engine} on "
-                    "the host, even when mounted read-only. Mount a path that "
-                    "does not contain the socket. To accept this access for the "
-                    "whole Compose project, set top-level "
-                    "x-inspect_docker_sandbox.unsafe_allow_docker_socket_mount "
-                    "to literal true. This can compromise the host.\n\n"
-                    "See https://inspect.aisi.org.uk/sandboxing.html#mounting-host-directories"
-                )
+        socket = _exposed_socket(host_path, sockets)
+        if socket is not None:
+            engine = "containerd" if socket.name == "containerd.sock" else "Docker"
+            raise PrerequisiteError(
+                f"{subject} is not permitted: it exposes the {engine} socket "
+                f"({socket}), which gives the container control of {engine} on "
+                "the host, even when mounted read-only. Mount a path that "
+                "does not contain the socket. To accept this access for the "
+                "whole Compose project, set top-level "
+                "x-inspect_docker_sandbox.unsafe_allow_docker_socket_mount "
+                "to literal true. This can compromise the host.\n\n"
+                "See https://inspect.aisi.org.uk/sandboxing.html#mounting-host-directories"
+            )
 
     for service_name, service in config["services"].items():
         for mount in service.get("volumes", []):
@@ -100,18 +99,40 @@ def _reject_docker_socket_mounts(config: dict[str, Any]) -> None:
             check(f"Docker Compose {kind} entry '{name}' file '{file}'", file)
 
 
+# Sockets in /run on a Linux Docker host (including Docker Desktop's VM). A
+# mount of /run or / exposes them. Directories holding the other socket paths
+# are not matched: Docker Desktop gives no usable socket through them.
+_HOST_RUN_SOCKETS = (
+    PurePosixPath("/run/docker.sock"),
+    PurePosixPath("/run/containerd/containerd.sock"),
+)
+
+
+def _exposed_socket(
+    host_path: str, sockets: list[PurePosixPath]
+) -> PurePosixPath | None:
+    """Return the socket that a mount of a host path would expose, if any."""
+    candidates = {_host_path(host_path), _host_path(os.path.realpath(host_path))}
+    for socket in sockets:
+        if socket in candidates:
+            return socket
+    for socket in _HOST_RUN_SOCKETS:
+        if any(socket.is_relative_to(candidate) for candidate in candidates):
+            return socket
+    return None
+
+
 def _docker_socket_paths() -> list[PurePosixPath]:
-    """Host paths where the Docker and containerd sockets are expected."""
-    paths = ["/var/run/docker.sock", "/run/docker.sock"]
-    # Docker Desktop and rootless sockets count only where they exist, so a
-    # mount of their parent directories is not rejected on other hosts
-    per_user = [
+    """Host paths that Docker treats as the Docker or containerd socket."""
+    paths = [
+        "/var/run/docker.sock",
+        "/run/docker.sock",
+        "/var/run/docker.sock.raw",
         os.path.expanduser("~/.docker/run/docker.sock"),
         os.path.expanduser("~/.docker/desktop/docker.sock"),
     ]
     if runtime_dir := os.environ.get("XDG_RUNTIME_DIR"):
-        per_user.append(os.path.join(runtime_dir, "docker.sock"))
-    paths.extend(path for path in per_user if os.path.exists(path))
+        paths.append(os.path.join(runtime_dir, "docker.sock"))
     # a bare 'unix://' selects the default socket, which is already listed
     scheme, _, docker_host_path = os.environ.get("DOCKER_HOST", "").partition("://")
     if scheme == "unix" and docker_host_path:

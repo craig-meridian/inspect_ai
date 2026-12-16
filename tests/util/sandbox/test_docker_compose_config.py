@@ -753,9 +753,10 @@ async def test_read_only_host_binds_reject_remount_privileges(
         "/run/docker.sock",
         "//var/run/docker.sock",
         "/var/lib/../run/docker.sock",
-        "/var/run",
+        "/var/run/docker.sock.raw",
+        os.path.expanduser("~/.docker/run/docker.sock"),
+        os.path.expanduser("~/.docker/desktop/docker.sock"),
         "/run/",
-        "/var",
         "/",
     ],
 )
@@ -799,7 +800,17 @@ async def test_docker_socket_configs_and_secrets_rejected(kind: str) -> None:
         await validate_compose_mounts(config, "inspect-test")
 
 
-@pytest.mark.parametrize("source", ["/var/run/docker", "/var/lib", "/srv/docker.sock"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "/var/run/docker",
+        "/var/lib",
+        "/var",
+        "/run/user",
+        "/srv/docker.sock",
+        os.path.expanduser("~/.docker"),
+    ],
+)
 async def test_mounts_beside_docker_socket_supported(
     source: str, read_only_bind: dict[str, Any], mount_daemon: dict[str, Any]
 ) -> None:
@@ -839,13 +850,23 @@ async def test_docker_socket_opt_in_keeps_writable_mounts_rejected(
         await validate_compose_mounts(read_only_bind, "inspect-test")
 
 
-async def test_docker_host_socket_mount_rejected(
-    read_only_bind: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("variable", ["DOCKER_HOST", "XDG_RUNTIME_DIR"])
+async def test_configured_docker_socket_mount_rejected(
+    variable: str,
+    read_only_bind: dict[str, Any],
+    mount_daemon: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DOCKER_HOST", "unix:///custom/engine.sock")
-    read_only_bind["services"]["default"]["volumes"][0]["source"] = "/custom"
-    with pytest.raises(PrerequisiteError, match=r"\(/custom/engine.sock\)"):
+    if variable == "DOCKER_HOST":
+        monkeypatch.setenv("DOCKER_HOST", "unix:///custom/docker.sock")
+    else:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", "/custom")
+    mount = read_only_bind["services"]["default"]["volumes"][0]
+    mount["source"] = "/custom/docker.sock"
+    with pytest.raises(PrerequisiteError, match=r"\(/custom/docker.sock\)"):
         await validate_compose_mounts(read_only_bind, "inspect-test")
+    mount["source"] = "/custom"
+    await validate_compose_mounts(read_only_bind, "inspect-test")
 
 
 async def test_docker_host_without_socket_path_adds_no_socket(
@@ -858,30 +879,12 @@ async def test_docker_host_without_socket_path_adds_no_socket(
     await validate_compose_mounts(read_only_bind, "inspect-test")
 
 
-@pytest.mark.parametrize("socket_exists", [True, False])
-async def test_per_user_docker_socket_rejected_where_present(
-    socket_exists: bool,
-    read_only_bind: dict[str, Any],
-    mount_daemon: dict[str, Any],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
-    if socket_exists:
-        (tmp_path / "docker.sock").touch()
-    read_only_bind["services"]["default"]["volumes"][0]["source"] = str(tmp_path)
-    if socket_exists:
-        with pytest.raises(PrerequisiteError, match="exposes the Docker socket"):
-            await validate_compose_mounts(read_only_bind, "inspect-test")
-    else:
-        await validate_compose_mounts(read_only_bind, "inspect-test")
-
-
+@pytest.mark.parametrize("target", ["/var/run/docker.sock", "/run"])
 async def test_docker_socket_mount_rejected_through_symlink(
-    read_only_bind: dict[str, Any], tmp_path: Path
+    target: str, read_only_bind: dict[str, Any], tmp_path: Path
 ) -> None:
-    link = tmp_path / "engine.sock"
-    link.symlink_to("/var/run/docker.sock")
+    link = tmp_path / "link"
+    link.symlink_to(target)
     read_only_bind["services"]["default"]["volumes"][0]["source"] = str(link)
     with pytest.raises(PrerequisiteError, match="exposes the Docker socket"):
         await validate_compose_mounts(read_only_bind, "inspect-test")
