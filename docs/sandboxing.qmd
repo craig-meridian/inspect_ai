@@ -435,7 +435,8 @@ Read-only sharing requires Docker Engine 25+, Compose 2.24+, and Linux kernel 5.
 
 Inspect also rejects read-only host mounts if the service's privileges or mount options could make them writable.
 
-Inspect also blocks mounts that expose the Docker socket (`/var/run/docker.sock`) or the containerd socket (`/run/containerd/containerd.sock`), whether read-only or not. A container that can connect to either socket controls containers on the host, and a read-only mount does not prevent connecting. This covers a mount of `/run` or `/`, which contain the sockets on the Docker host, and Compose `configs` and `secrets` that reference a socket. Inspect compares paths with the usual socket locations and the `DOCKER_HOST` socket, so the check catches mistakes but does not detect a socket at another path, another directory that contains a socket, or a daemon reachable over the network.
+Inspect also blocks mounts of the Docker socket (`/var/run/docker.sock`) or the containerd socket (`/run/containerd/containerd.sock`), whether read-only or not. A container that can connect to either socket controls containers on the host, and a read-only mount does not prevent connecting. A bind mount is blocked when its host path or container path is named `docker.sock`, `docker.sock.raw` or `containerd.sock`, or when its host path is `/`, `/run` or `/var/run`, which hold these sockets on a Linux Docker host. The same applies to the files of Compose `configs` and `secrets`. Inspect decides from the paths in the Compose configuration alone, so the result is the same on every machine. The check catches the common mistake and is not a guarantee: it does not detect a socket mounted under another name or through another directory, or a daemon reachable over the network.
+
 
 These checks only cover mounts; privileged containers or host devices can still give an agent access to the host.
 

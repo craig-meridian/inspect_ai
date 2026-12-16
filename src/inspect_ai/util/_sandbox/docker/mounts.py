@@ -56,29 +56,28 @@ def _unsafe_opt_in(config: dict[str, Any], name: str) -> bool:
     return allow
 
 
+# File names of the Docker and containerd API sockets.
+_ENGINE_SOCKET_NAMES = frozenset({"docker.sock", "docker.sock.raw", "containerd.sock"})
+
+# Directories that hold those sockets on a Linux Docker host.
+_ENGINE_SOCKET_DIRS = frozenset({"/", "/run", "/var/run"})
+
+
 def _reject_docker_socket_mounts(config: dict[str, Any]) -> None:
     """Reject mounts of the Docker or containerd socket, even read-only.
 
     A container that can connect to either socket controls containers on the
-    host, and a read-only mount still allows connecting. This catches mistakes
-    only: paths are compared with the usual socket locations, so a daemon
-    socket elsewhere, a symlink on a remote Docker host or a daemon reachable
-    over TCP is not detected.
+    host, and a read-only mount still allows connecting.
     """
-    sockets = _docker_socket_paths()
 
-    def check(subject: str, host_path: Any) -> None:
-        if not isinstance(host_path, str):
-            return
-        socket = _exposed_socket(host_path, sockets)
-        if socket is not None:
-            engine = "containerd" if socket.name == "containerd.sock" else "Docker"
+    def check(subject: str, source: Any, target: Any = None) -> None:
+        reason = _engine_socket_access(source, target)
+        if reason is not None:
             raise PrerequisiteError(
-                f"{subject} is not permitted: it exposes the {engine} socket "
-                f"({socket}), which gives the container control of {engine} on "
-                "the host, even when mounted read-only. Mount a path that "
-                "does not contain the socket. To accept this access for the "
-                "whole Compose project, set top-level "
+                f"{subject} is not permitted: {reason}. A container that can "
+                "connect to one of these sockets controls containers on the "
+                "host, even when the mount is read-only. To accept this access "
+                "for the whole Compose project, set top-level "
                 "x-inspect_docker_sandbox.unsafe_allow_docker_socket_mount "
                 "to literal true. This can compromise the host.\n\n"
                 "See https://inspect.aisi.org.uk/sandboxing.html#mounting-host-directories"
@@ -87,11 +86,11 @@ def _reject_docker_socket_mounts(config: dict[str, Any]) -> None:
     for service_name, service in config["services"].items():
         for mount in service.get("volumes", []):
             if mount["type"] == "bind":
-                source = mount.get("source")
+                source, target = mount.get("source"), mount["target"]
                 check(
-                    f"Docker service '{service_name}' mount "
-                    f"'{source} -> {mount['target']}'",
+                    f"Docker service '{service_name}' mount '{source} -> {target}'",
                     source,
+                    target,
                 )
     for kind in ("configs", "secrets"):
         for name, entry in (config.get(kind) or {}).items():
@@ -99,58 +98,27 @@ def _reject_docker_socket_mounts(config: dict[str, Any]) -> None:
             check(f"Docker Compose {kind} entry '{name}' file '{file}'", file)
 
 
-# Sockets in /run on a Linux Docker host (including Docker Desktop's VM). A
-# mount of /run or / exposes them. Directories holding the other socket paths
-# are not matched: Docker Desktop gives no usable socket through them.
-_HOST_RUN_SOCKETS = (
-    PurePosixPath("/run/docker.sock"),
-    PurePosixPath("/run/containerd/containerd.sock"),
-)
+def _engine_socket_access(source: Any, target: Any) -> str | None:
+    """Say why a mount's host and container paths give access to an engine socket.
 
-
-def _exposed_socket(
-    host_path: str, sockets: list[PurePosixPath]
-) -> PurePosixPath | None:
-    """Return the socket that a mount of a host path would expose, if any."""
-    candidates = {_host_path(host_path), _host_path(os.path.realpath(host_path))}
-    for socket in sockets:
-        if socket in candidates:
-            return socket
-    for socket in _HOST_RUN_SOCKETS:
-        if any(socket.is_relative_to(candidate) for candidate in candidates):
-            return socket
-    return None
-
-
-def _docker_socket_paths() -> list[PurePosixPath]:
-    """Host paths that Docker treats as the Docker or containerd socket."""
+    The answer depends only on the two paths as written: one is named as a
+    socket, or the host path is a directory that conventionally holds one. It
+    reads no files and no environment, because the Docker host (which may be
+    a VM or another machine) resolves the host path, and a Compose config
+    must get the same answer wherever it runs. So this catches the common
+    mistake and is not a guarantee: a socket under another name, or reached
+    through another directory or a symlink, is not detected.
+    """
     paths = [
-        "/var/run/docker.sock",
-        "/run/docker.sock",
-        "/var/run/docker.sock.raw",
-        os.path.expanduser("~/.docker/run/docker.sock"),
-        os.path.expanduser("~/.docker/desktop/docker.sock"),
+        posixpath.normpath(path).replace("//", "/") if isinstance(path, str) else ""
+        for path in (source, target)
     ]
-    if runtime_dir := os.environ.get("XDG_RUNTIME_DIR"):
-        paths.append(os.path.join(runtime_dir, "docker.sock"))
-    # a bare 'unix://' selects the default socket, which is already listed
-    scheme, _, docker_host_path = os.environ.get("DOCKER_HOST", "").partition("://")
-    if scheme == "unix" and docker_host_path:
-        paths.append(docker_host_path)
-    paths += ["/var/run/containerd/containerd.sock", "/run/containerd/containerd.sock"]
-    # paths as written come first, so an error names the path the user mounted
-    return list(
-        dict.fromkeys(
-            [_host_path(path) for path in paths]
-            + [_host_path(os.path.realpath(path)) for path in paths]
-        )
-    )
-
-
-def _host_path(path: str) -> PurePosixPath:
-    """Normalize a host path for comparison, without resolving symlinks."""
-    # normpath keeps a leading '//' (as in '//var/run/docker.sock')
-    return PurePosixPath(posixpath.normpath(path).replace("//", "/"))
+    for path in paths:
+        if posixpath.basename(path) in _ENGINE_SOCKET_NAMES:
+            return f"'{path}' is a Docker or containerd socket"
+    if paths[0] in _ENGINE_SOCKET_DIRS:
+        return f"'{paths[0]}' holds the Docker and containerd sockets"
+    return None
 
 
 def _validate_service_mounts(
