@@ -41,10 +41,16 @@ for path in sys.argv[1:]:
     s.settimeout(5)
     try:
         s.connect(path)
-        s.sendall(b"GET /_ping HTTP/1.0\r\nHost: docker\r\n\r\n")
-        print(f"{path}: CONNECTED {s.recv(64).splitlines()[0].decode()}")
     except OSError as ex:
         print(f"{path}: no ({type(ex).__name__}: {ex})")
+        continue
+    # the Docker API answers this ping; containerd (gRPC) may not
+    try:
+        s.sendall(b"GET /_ping HTTP/1.0\r\nHost: docker\r\n\r\n")
+        reply = s.recv(64).splitlines()[:1]
+    except OSError:
+        reply = []
+    print(f"{path}: CONNECTED {reply[0].decode(errors='replace') if reply else ''}")
 """
 
 
@@ -73,6 +79,8 @@ def cases(control_dir: str) -> list[Case]:
             ],
         ),
         Case("/var/run/docker.sock.raw", [""]),
+        Case("/run/containerd/containerd.sock", [""]),
+        Case("/run/containerd", ["/containerd.sock"]),
         Case(f"{HOME}/.docker/run/docker.sock", [""]),
         Case(f"{HOME}/.docker/desktop/docker.sock", [""]),
         Case(f"{HOME}/.docker", ["/run/docker.sock", "/desktop/docker.sock"]),
@@ -113,7 +121,7 @@ def inspect_result(source: str, work_dir: Path) -> str:
         anyio.run(validate_compose_mounts, config, "inspect-test")
     except PrerequisiteError as ex:
         message = str(ex).splitlines()[0]
-        kind = "socket" if "exposes the Docker socket" in message else "OTHER"
+        kind = "socket" if " socket (" in message else "OTHER"
         return f"REJECTED ({kind}) [compose source: {compose_source}] {message[:160]}"
     return f"allowed [compose source: {compose_source}]"
 
