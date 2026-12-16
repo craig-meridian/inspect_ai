@@ -1,5 +1,6 @@
 import json
 import os
+import posixpath
 import re
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -15,10 +16,14 @@ from .prereqs import (
 
 
 async def validate_compose_mounts(config: dict[str, Any], project_name: str) -> None:
-    """Reject host writes and unverifiable mounts across all Compose services."""
+    """Reject host writes, Docker socket access and unverifiable Compose mounts."""
     _reject_binds_into_auto_compose_dir(config)
-    if _unsafe_mounts_allowed(config):
+    allow_writes = _unsafe_opt_in(config, "unsafe_allow_writable_host_mounts")
+    allow_socket = _unsafe_opt_in(config, "unsafe_allow_docker_socket_mount")
+    if allow_writes:
         return
+    if not allow_socket:
+        _reject_docker_socket_mounts(config)
 
     volumes = config.get("volumes", {})
     bind_runtimes: dict[str | None, str] = {
@@ -35,21 +40,94 @@ async def validate_compose_mounts(config: dict[str, Any], project_name: str) -> 
         await _validate_read_only_support(bind_runtimes)
 
 
-def _unsafe_mounts_allowed(config: dict[str, Any]) -> bool:
+def _unsafe_opt_in(config: dict[str, Any], name: str) -> bool:
     """Require an explicit boolean opt-in to unsafe host access.
 
     Compose preserves extension value types: interpolation produces a string,
     so only a literal boolean can authorize unsafe mounts.
     """
-    settings = docker_sandbox_settings(config)
-    allow_writes = settings.get("unsafe_allow_writable_host_mounts", False)
-    if type(allow_writes) is not bool:
+    allow = docker_sandbox_settings(config).get(name, False)
+    if type(allow) is not bool:
         raise PrerequisiteError(
-            "x-inspect_docker_sandbox.unsafe_allow_writable_host_mounts must be a "
+            f"x-inspect_docker_sandbox.{name} must be a "
             "literal boolean (true or false), without environment or sample "
             "metadata interpolation."
         )
-    return allow_writes
+    return allow
+
+
+def _reject_docker_socket_mounts(config: dict[str, Any]) -> None:
+    """Reject host paths that hold the Docker socket, even read-only.
+
+    A container that can connect to the socket controls Docker on the host,
+    and a read-only mount still allows connecting. This catches mistakes
+    only: paths are compared with the usual socket locations, so a daemon
+    socket elsewhere, a symlink on a remote Docker host or a daemon reachable
+    over TCP is not detected.
+    """
+    sockets = _docker_socket_paths()
+
+    def check(subject: str, host_path: Any) -> None:
+        if not isinstance(host_path, str):
+            return
+        candidates = {_host_path(host_path), _host_path(os.path.realpath(host_path))}
+        for socket in sockets:
+            if any(socket.is_relative_to(candidate) for candidate in candidates):
+                raise PrerequisiteError(
+                    f"{subject} is not permitted: it exposes the Docker socket "
+                    f"({socket}), which gives the container control of Docker on "
+                    "the host, even when mounted read-only. Mount a path that "
+                    "does not contain the socket. To accept this access for the "
+                    "whole Compose project, set top-level "
+                    "x-inspect_docker_sandbox.unsafe_allow_docker_socket_mount "
+                    "to literal true. This can compromise the host.\n\n"
+                    "See https://inspect.aisi.org.uk/sandboxing.html#mounting-host-directories"
+                )
+
+    for service_name, service in config["services"].items():
+        for mount in service.get("volumes", []):
+            if mount["type"] == "bind":
+                source = mount.get("source")
+                check(
+                    f"Docker service '{service_name}' mount "
+                    f"'{source} -> {mount['target']}'",
+                    source,
+                )
+    for kind in ("configs", "secrets"):
+        for name, entry in (config.get(kind) or {}).items():
+            file = entry.get("file")
+            check(f"Docker Compose {kind} entry '{name}' file '{file}'", file)
+
+
+def _docker_socket_paths() -> list[PurePosixPath]:
+    """Host paths where the Docker socket is expected."""
+    paths = ["/var/run/docker.sock", "/run/docker.sock"]
+    # Docker Desktop and rootless sockets count only where they exist, so a
+    # mount of their parent directories is not rejected on other hosts
+    per_user = [
+        os.path.expanduser("~/.docker/run/docker.sock"),
+        os.path.expanduser("~/.docker/desktop/docker.sock"),
+    ]
+    if runtime_dir := os.environ.get("XDG_RUNTIME_DIR"):
+        per_user.append(os.path.join(runtime_dir, "docker.sock"))
+    paths.extend(path for path in per_user if os.path.exists(path))
+    # a bare 'unix://' selects the default socket, which is already listed
+    scheme, _, docker_host_path = os.environ.get("DOCKER_HOST", "").partition("://")
+    if scheme == "unix" and docker_host_path:
+        paths.append(docker_host_path)
+    # paths as written come first, so an error names the path the user mounted
+    return list(
+        dict.fromkeys(
+            [_host_path(path) for path in paths]
+            + [_host_path(os.path.realpath(path)) for path in paths]
+        )
+    )
+
+
+def _host_path(path: str) -> PurePosixPath:
+    """Normalize a host path for comparison, without resolving symlinks."""
+    # normpath keeps a leading '//' (as in '//var/run/docker.sock')
+    return PurePosixPath(posixpath.normpath(path).replace("//", "/"))
 
 
 def _validate_service_mounts(

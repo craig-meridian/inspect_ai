@@ -504,14 +504,16 @@ async def test_invalid_host_mount_settings_explain_yaml(settings: Any) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "setting",
+    ["unsafe_allow_writable_host_mounts", "unsafe_allow_docker_socket_mount"],
+)
 @pytest.mark.parametrize("allow", [None, "true", "false", 1, 0, "${ALLOW:-true}"])
-async def test_host_mount_opt_in_requires_boolean(allow: Any) -> None:
-    with pytest.raises(PrerequisiteError, match="literal boolean"):
+async def test_host_mount_opt_in_requires_boolean(setting: str, allow: Any) -> None:
+    with pytest.raises(PrerequisiteError, match=f"{setting} must be a literal boolean"):
         await validate_compose_mounts(
             {
-                "x-inspect_docker_sandbox": {
-                    "unsafe_allow_writable_host_mounts": allow
-                },
+                "x-inspect_docker_sandbox": {setting: allow},
                 "services": {"default": {}},
             },
             "inspect-test",
@@ -742,6 +744,146 @@ async def test_read_only_host_binds_reject_remount_privileges(
         "unsafe_allow_writable_host_mounts": True
     }
     await validate_compose_mounts(read_only_bind, "inspect-test")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "/var/run/docker.sock",
+        "/run/docker.sock",
+        "//var/run/docker.sock",
+        "/var/lib/../run/docker.sock",
+        "/var/run",
+        "/run/",
+        "/var",
+        "/",
+    ],
+)
+async def test_docker_socket_mounts_rejected(
+    source: str, read_only_bind: dict[str, Any]
+) -> None:
+    read_only_bind["services"]["default"]["volumes"][0]["source"] = source
+    with pytest.raises(
+        PrerequisiteError, match="default.*?exposes the Docker socket"
+    ) as ex:
+        await validate_compose_mounts(read_only_bind, "inspect-test")
+    assert "unsafe_allow_docker_socket_mount" in str(ex.value)
+
+
+@pytest.mark.parametrize("kind", ["configs", "secrets"])
+async def test_docker_socket_configs_and_secrets_rejected(kind: str) -> None:
+    config = {
+        "services": {"default": {kind: [{"source": "engine"}]}},
+        kind: {"engine": {"file": "/var/run/docker.sock"}},
+    }
+    with pytest.raises(
+        PrerequisiteError, match=f"{kind} entry 'engine'.*?exposes the Docker socket"
+    ):
+        await validate_compose_mounts(config, "inspect-test")
+
+
+@pytest.mark.parametrize("source", ["/var/run/docker", "/var/lib", "/srv/docker.sock"])
+async def test_mounts_beside_docker_socket_supported(
+    source: str, read_only_bind: dict[str, Any], mount_daemon: dict[str, Any]
+) -> None:
+    read_only_bind["services"]["default"]["volumes"][0]["source"] = source
+    await validate_compose_mounts(read_only_bind, "inspect-test")
+
+
+@pytest.mark.parametrize(
+    "setting",
+    ["unsafe_allow_docker_socket_mount", "unsafe_allow_writable_host_mounts"],
+)
+async def test_docker_socket_mount_opt_in(
+    setting: str, read_only_bind: dict[str, Any], mount_daemon: dict[str, Any]
+) -> None:
+    read_only_bind["services"]["default"]["volumes"][0]["source"] = (
+        "/var/run/docker.sock"
+    )
+    read_only_bind["x-inspect_docker_sandbox"] = {setting: True}
+    await validate_compose_mounts(read_only_bind, "inspect-test")
+
+
+async def test_docker_socket_opt_in_keeps_writable_mounts_rejected(
+    read_only_bind: dict[str, Any],
+) -> None:
+    mount = read_only_bind["services"]["default"]["volumes"][0]
+    mount.update(source="/var/run/docker.sock", read_only=False)
+    with pytest.raises(PrerequisiteError, match=r"\(/var/run/docker.sock\)"):
+        await validate_compose_mounts(read_only_bind, "inspect-test")
+    read_only_bind["x-inspect_docker_sandbox"] = {
+        "unsafe_allow_docker_socket_mount": True
+    }
+    with pytest.raises(PrerequisiteError, match="writable host bind"):
+        await validate_compose_mounts(read_only_bind, "inspect-test")
+
+
+async def test_docker_host_socket_mount_rejected(
+    read_only_bind: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DOCKER_HOST", "unix:///custom/engine.sock")
+    read_only_bind["services"]["default"]["volumes"][0]["source"] = "/custom"
+    with pytest.raises(PrerequisiteError, match=r"\(/custom/engine.sock\)"):
+        await validate_compose_mounts(read_only_bind, "inspect-test")
+
+
+async def test_docker_host_without_socket_path_adds_no_socket(
+    read_only_bind: dict[str, Any],
+    mount_daemon: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DOCKER_HOST", "unix://")
+    read_only_bind["services"]["default"]["volumes"][0]["source"] = os.getcwd()
+    await validate_compose_mounts(read_only_bind, "inspect-test")
+
+
+@pytest.mark.parametrize("socket_exists", [True, False])
+async def test_per_user_docker_socket_rejected_where_present(
+    socket_exists: bool,
+    read_only_bind: dict[str, Any],
+    mount_daemon: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    if socket_exists:
+        (tmp_path / "docker.sock").touch()
+    read_only_bind["services"]["default"]["volumes"][0]["source"] = str(tmp_path)
+    if socket_exists:
+        with pytest.raises(PrerequisiteError, match="exposes the Docker socket"):
+            await validate_compose_mounts(read_only_bind, "inspect-test")
+    else:
+        await validate_compose_mounts(read_only_bind, "inspect-test")
+
+
+async def test_docker_socket_mount_rejected_through_symlink(
+    read_only_bind: dict[str, Any], tmp_path: Path
+) -> None:
+    link = tmp_path / "engine.sock"
+    link.symlink_to("/var/run/docker.sock")
+    read_only_bind["services"]["default"]["volumes"][0]["source"] = str(link)
+    with pytest.raises(PrerequisiteError, match="exposes the Docker socket"):
+        await validate_compose_mounts(read_only_bind, "inspect-test")
+
+
+@skip_if_no_docker
+@pytest.mark.parametrize("via", ["volume", "secret"])
+async def test_compose_resolved_docker_socket_mount_rejected(
+    via: str, tmp_path: Path
+) -> None:
+    mount = (
+        "    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock:ro\n"
+        if via == "volume"
+        else "    secrets:\n      - engine\n"
+        "secrets:\n  engine:\n    file: /var/run/docker.sock\n"
+    )
+    config = tmp_path / "compose.yaml"
+    config.write_text(f"services:\n  default:\n    image: alpine\n{mount}")
+    project = await ComposeProject.create(
+        name="inspect-socket-mount", config=str(config)
+    )
+    with pytest.raises(PrerequisiteError, match="exposes the Docker socket"):
+        await compose_services(project)
 
 
 @skip_if_no_docker
