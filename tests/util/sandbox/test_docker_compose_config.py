@@ -770,6 +770,23 @@ async def test_docker_socket_mounts_rejected(
     assert "unsafe_allow_docker_socket_mount" in str(ex.value)
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "/run/containerd/containerd.sock",
+        "/var/run/containerd/containerd.sock",
+        "/run/containerd",
+    ],
+)
+async def test_containerd_socket_mounts_rejected(
+    source: str, read_only_bind: dict[str, Any]
+) -> None:
+    read_only_bind["services"]["default"]["volumes"][0]["source"] = source
+    with pytest.raises(PrerequisiteError, match="exposes the containerd socket") as ex:
+        await validate_compose_mounts(read_only_bind, "inspect-test")
+    assert "unsafe_allow_docker_socket_mount" in str(ex.value)
+
+
 @pytest.mark.parametrize("kind", ["configs", "secrets"])
 async def test_docker_socket_configs_and_secrets_rejected(kind: str) -> None:
     config = {
@@ -794,12 +811,16 @@ async def test_mounts_beside_docker_socket_supported(
     "setting",
     ["unsafe_allow_docker_socket_mount", "unsafe_allow_writable_host_mounts"],
 )
+@pytest.mark.parametrize(
+    "source", ["/var/run/docker.sock", "/run/containerd/containerd.sock"]
+)
 async def test_docker_socket_mount_opt_in(
-    setting: str, read_only_bind: dict[str, Any], mount_daemon: dict[str, Any]
+    source: str,
+    setting: str,
+    read_only_bind: dict[str, Any],
+    mount_daemon: dict[str, Any],
 ) -> None:
-    read_only_bind["services"]["default"]["volumes"][0]["source"] = (
-        "/var/run/docker.sock"
-    )
+    read_only_bind["services"]["default"]["volumes"][0]["source"] = source
     read_only_bind["x-inspect_docker_sandbox"] = {setting: True}
     await validate_compose_mounts(read_only_bind, "inspect-test")
 

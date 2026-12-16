@@ -57,10 +57,10 @@ def _unsafe_opt_in(config: dict[str, Any], name: str) -> bool:
 
 
 def _reject_docker_socket_mounts(config: dict[str, Any]) -> None:
-    """Reject host paths that hold the Docker socket, even read-only.
+    """Reject host paths that hold the Docker or containerd socket, even read-only.
 
-    A container that can connect to the socket controls Docker on the host,
-    and a read-only mount still allows connecting. This catches mistakes
+    A container that can connect to either socket controls containers on the
+    host, and a read-only mount still allows connecting. This catches mistakes
     only: paths are compared with the usual socket locations, so a daemon
     socket elsewhere, a symlink on a remote Docker host or a daemon reachable
     over TCP is not detected.
@@ -73,9 +73,10 @@ def _reject_docker_socket_mounts(config: dict[str, Any]) -> None:
         candidates = {_host_path(host_path), _host_path(os.path.realpath(host_path))}
         for socket in sockets:
             if any(socket.is_relative_to(candidate) for candidate in candidates):
+                engine = "containerd" if socket.name == "containerd.sock" else "Docker"
                 raise PrerequisiteError(
-                    f"{subject} is not permitted: it exposes the Docker socket "
-                    f"({socket}), which gives the container control of Docker on "
+                    f"{subject} is not permitted: it exposes the {engine} socket "
+                    f"({socket}), which gives the container control of {engine} on "
                     "the host, even when mounted read-only. Mount a path that "
                     "does not contain the socket. To accept this access for the "
                     "whole Compose project, set top-level "
@@ -100,7 +101,7 @@ def _reject_docker_socket_mounts(config: dict[str, Any]) -> None:
 
 
 def _docker_socket_paths() -> list[PurePosixPath]:
-    """Host paths where the Docker socket is expected."""
+    """Host paths where the Docker and containerd sockets are expected."""
     paths = ["/var/run/docker.sock", "/run/docker.sock"]
     # Docker Desktop and rootless sockets count only where they exist, so a
     # mount of their parent directories is not rejected on other hosts
@@ -115,6 +116,7 @@ def _docker_socket_paths() -> list[PurePosixPath]:
     scheme, _, docker_host_path = os.environ.get("DOCKER_HOST", "").partition("://")
     if scheme == "unix" and docker_host_path:
         paths.append(docker_host_path)
+    paths += ["/var/run/containerd/containerd.sock", "/run/containerd/containerd.sock"]
     # paths as written come first, so an error names the path the user mounted
     return list(
         dict.fromkeys(
